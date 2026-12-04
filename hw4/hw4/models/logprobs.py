@@ -43,7 +43,34 @@ def compute_per_token_logprobs(
     #
     # Respect enable_grad: when enable_grad=False this function should not build an
     # autograd graph.
-    raise NotImplementedError("student TODO: compute_per_token_logprobs")
+    # enable_grad=False (rollout 수집) 이면 no_grad 처럼, True (학습) 이면 grad 흐름
+    with torch.set_grad_enabled(enable_grad):
+        # 입력: input_ids [B, L], attention_mask [B, L]
+        # 출력: logits [B, L, V]
+        #   logits[b, t, :] = b번째 문장에서 0..t 번 토큰까지 본 뒤 "t+1 번 토큰" 후보 V개의 점수
+        out = model(input_ids, attention_mask, use_cache=False)
+        logits = out.logits  # [B, L, V]
+
+        B, L = input_ids.shape   # B = 문장(답변) 개수, L = 토큰 길이 (프롬프트+답변+패딩)
+        V = logits.shape[-1]     # V = 어휘 크기 (약 15만)
+
+        # 한 칸 어긋나게 짝짓기. 예) L=4, 토큰 [A, B, C, D]
+        #   logits 위치 0 (A 봄)      -> 정답 B = input_ids[:, 1]
+        #   logits 위치 1 (A,B 봄)    -> 정답 C = input_ids[:, 2]
+        #   logits 위치 2 (A,B,C 봄)  -> 정답 D = input_ids[:, 3]
+        #   logits 위치 3 (다 봄)     -> 정답 없음 (문장 끝) => 버림
+        pred = logits[:, :-1, :]   # [B, L-1, V] 위치 0..L-2 만 씀 (마지막 위치 버림)
+        target = input_ids[:, 1:]  # [B, L-1]    토큰 1..L-1 만 씀 (첫 토큰은 예측한 logits 가 없음)
+
+        # F.cross_entropy 는 (예측 [개수, V], 정답 [개수]) 모양만 받아서 한 줄로 폄
+        #   pred.reshape(-1, V)  : [B, L-1, V] -> [B*(L-1), V]
+        #   target.reshape(-1)   : [B, L-1]    -> [B*(L-1)]
+        # 결과 nll = -log p(정답 토큰), reduction='none' 이라 평균 안 내고 토큰마다 하나씩
+        nll = F.cross_entropy(pred.reshape(-1, V), target.reshape(-1), reduction="none")  # [B*(L-1)]
+
+        # 부호 뒤집어서 log p 로, 모양은 다시 [B, L-1]
+        #   결과[b, t] = log p(토큰 t+1 | 토큰 0..t)
+        return -nll.reshape(B, L - 1)
 
 
 def build_completion_mask(
@@ -66,7 +93,31 @@ def build_completion_mask(
     # prompt_input_len is the (padded) prompt length before completion tokens were
     # appended. You can use attention_mask to exclude padding; pad_token_id is passed
     # for convenience but a direct attention-mask-based solution is fine.
-    raise NotImplementedError("student TODO: build_completion_mask")
+
+    # 예) L=6, prompt_input_len=3, 마지막 하나는 패딩
+    #   토큰 번호       :  0   1   2 |  3   4 |  5
+    #   input_ids       : P0  P1  P2 | C0  C1 | PAD
+    #   attention_mask  :  1   1   1 |  1   1 |  0        [B, L]
+    #
+    #   logprob 칸 t    :  0   1   2   3   4              [B, L-1]  (칸 t 는 토큰 t+1 을 채점)
+    #   칸 t 가 채점    : P1  P2  C0  C1  PAD
+    #   원하는 mask     :  0   0   1   1   0
+
+    # 1) 패딩 제외: attention_mask 를 한 칸 밀어서 자르면 칸 t 에 "토큰 t+1 이 진짜 토큰인가" 가 옴
+    #    attention_mask[:, 1:] : [B, L] -> [B, L-1]   예시 결과: 1 1 1 1 0
+    #    clone  = 아래에서 0 을 덮어쓸 거라 원본 attention_mask 안 건드리게 복사
+    #    float  = 나중에 logprob(실수) 이랑 곱해야 해서
+    mask = attention_mask[:, 1:].clone().float()  # [B, L-1]
+
+    # 2) 프롬프트 제외: 첫 completion 토큰(C0)은 토큰 번호 prompt_input_len,
+    #    그 점수는 한 칸 앞인 칸 prompt_input_len - 1 에 있음 (예시: 3 - 1 = 2)
+    #    그래서 그 앞 칸들 (예시: 칸 0, 1) 은 프롬프트를 채점하는 칸 -> 0
+    #    max(..., 0) = prompt_input_len 이 0 일 때 -1 이 돼서 [:-1] 로 거의 다 지워지는 것 방지
+    first_completion_idx = max(prompt_input_len - 1, 0)
+    mask[:, :first_completion_idx] = 0.0          # 예시 결과: 0 0 1 1 0
+
+    # [B, L-1] float, attention_mask 에서 만들어서 device 도 같음
+    return mask
 
 
 def masked_sum(x: torch.Tensor, mask: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -110,4 +161,7 @@ def approx_kl_from_logprobs(
     #                             = KL(p_new || p_ref).
     #
     # The clamp to [-20, 20] is for numerical stability / variance control.
-    raise NotImplementedError("student TODO: approx_kl_from_logprobs")
+    delta = torch.clamp(ref_logprobs - new_logprobs, min=-log_ratio_clip, max=log_ratio_clip)
+    per_token = torch.exp(delta) - delta - 1
+    return masked_mean(per_token, mask, eps)
+    # raise NotImplementedError("student TODO: approx_kl_from_logprobs")

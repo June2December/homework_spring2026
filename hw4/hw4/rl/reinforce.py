@@ -87,7 +87,33 @@ class Reinforce(RLAlgorithm):
             # 4. kl = approx_kl_from_logprobs(new_logp, mb.ref_logprobs, mask)
             # 5. entropy = -masked_mean(new_logp, mask) for LOGGING ONLY
             #    (do not add an entropy term to the loss)
-            raise NotImplementedError("student TODO: Reinforce.update minibatch computations")
+
+            # 1) 지금 정책(LoRA)이 각 토큰에 준 log-prob.
+            #    new_logp[i, t] = log pi_theta(토큰 t+1 | 그 앞 토큰들)      [B_mb, L-1]
+            new_logp = compute_per_token_logprobs(model, mb.input_ids, mb.attention_mask)
+
+            # 2) 답변 하나당 숫자 하나로 줄이기: completion 토큰들의 log-prob 평균
+            #    seq_logp[i] = sum_t(mask * new_logp) / (completion 토큰 개수)   [B_mb, L-1] -> [B_mb]
+            #    adv 가 답변당 하나([B_mb])라서 곱하려면 logp 도 답변당 하나여야 함
+            seq_logp = masked_mean_per_row(new_logp, mask)
+
+            # 3) 이제 시쿼스레벨? 답변 하나에 대한 
+            """
+            변수	            모양	    한 원소의 뜻
+            new_logp	    [B_mb, L-1]	    답변 i의 토큰 t에 준 log-prob
+            mask	        [B_mb, L-1]	    그 칸이 답변 토큰이면 1
+            seq_logp	    [B_mb]	        답변 i의 토큰 평균 log-prob
+            adv             [B_mb]	        답변 i의 advantage
+            adv * seq_logp	[B_mb]	        같은 답변끼리 곱함
+            pg_loss	        숫자 하나	    묶음 평균
+            """
+            pg_loss = -(adv * seq_logp).mean()
+
+            # 4) 
+            kl = approx_kl_from_logprobs(new_logp, mb.ref_logprobs, mask)
+
+            # 5) 
+            entropy = -masked_mean(new_logp, mask)
 
             loss = (pg_loss + cfg.kl_coef * kl) / max(1, grad_accum_steps)
             if not torch.isfinite(loss):

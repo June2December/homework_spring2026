@@ -202,7 +202,19 @@ def compute_group_advantages(rewards: torch.Tensor, group_size: int, eps: float 
     #   of your choice for that group
     #
     # Return a flat tensor with the same shape/order as rewards.
-    raise NotImplementedError("student TODO: compute_group_advantages")
+    if group_size <= 1:
+        return torch.zeros_like(rewards)
+    if rewards.numel() % group_size != 0:
+        raise ValueError(
+            f"rewards.numel()={rewards.numel()} is not divisible by group_size={group_size}. "
+            "This is likely a bug in the rollout code."
+        )
+    rewards = rewards.flatten().reshape(-1, group_size)
+    means = rewards.mean(dim=1, keepdim=True)
+    stds = rewards.std(dim=1, unbiased=False, keepdim=True)
+    A = (rewards - means) / (stds + eps)
+
+    return A.flatten()
 
 
 def maybe_normalize_advantages(advantages: torch.Tensor, enabled: bool, eps: float = 1e-6) -> torch.Tensor:
@@ -211,7 +223,15 @@ def maybe_normalize_advantages(advantages: torch.Tensor, enabled: bool, eps: flo
     # Again use the population standard deviation (unbiased=False).
     # Otherwise return A unchanged.
     # Keep the output shape identical to the input shape.
-    raise NotImplementedError("student TODO: maybe_normalize_advantages")
+    if not enabled:
+        return advantages
+    # 여기는 그룹별이 아니라 전체 N개에 대해 평균/표준편차 하나씩
+    mean = advantages.mean()
+    std = advantages.std(unbiased=False)
+    A = (advantages - mean) / (std + eps)
+
+    return A
+    # raise NotImplementedError("student TODO: maybe_normalize_advantages")
 
 
 def maybe_update_warmup_lr(optimizer: torch.optim.Optimizer, base_lr: float, step: int, warmup_steps: int) -> None:
