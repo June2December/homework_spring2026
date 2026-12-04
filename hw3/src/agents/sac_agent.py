@@ -89,9 +89,9 @@ class SoftActorCritic(nn.Module):
         if self.auto_tune_temperature:
             # TODO(Section 3.5): Initialize log_alpha, alpha_optimizer, and target_entropy
             # Hint: Initialize log_alpha to log(temperature) so alpha starts at the given temperature
-            self.log_alpha = None
-            self.alpha_optimizer = None
-            self.target_entropy = None
+            self.log_alpha = torch.tensor(np.log(self.temperature), requires_grad=True, device=ptu.device)
+            self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=alpha_learning_rate)
+            self.target_entropy = -self.action_dim
             # ENDTODO
 
         self.critic_loss = nn.MSELoss()
@@ -105,7 +105,7 @@ class SoftActorCritic(nn.Module):
         if self.auto_tune_temperature:
             # TODO(Section 3.5): Return the current learned temperature
             # skip here until we implement the temperature tuning
-            return None
+            return torch.exp(self.log_alpha).detach().item()
             # ENDTODO
         else:
             return self.temperature
@@ -163,7 +163,26 @@ class SoftActorCritic(nn.Module):
         if self.target_critic_backup_type == "mean":
             next_qs = next_qs.mean(dim=0)
         elif self.target_critic_backup_type == "min":
-            next_qs = None
+            # critic 2개가 같은 (s', a') 보고 낸 값 중에 작은거 = 부풀린 쪽 잘라내는거 (clipped)
+            #
+            # hopper singleq vs clipq 결과로 진짜 부풀었나 손계산 해봄 (학습 400k 이후 평균)
+            #   c = 보상/step + β*H  (critic target 에 들어가는거 그대로)
+            #   hopper 는 넘어지면 끝나니까 치타처럼 c/(1-γ) 무한합 하면 안되고
+            #   판 길이 L 이면 남은 step k 마다 c*(1-γ^k)/(1-γ), 이걸 판 안 모든 상태로 평균냄
+            #   clipq  : 3.67 + 0.1*(-1.32) = 3.54, L=314 -> 손계산 243 vs 로그 Q 249 (거의 맞음)
+            #   singleq: 3.38 + 0.1*(-2.20) = 3.16, L=234 -> 손계산 193 vs 로그 Q 279 (279/193 = 약 1.45)
+            # 왜 45% 부풀었냐
+            #   singleq 가 실제로 덜 벌고(3.38<3.67) 더 빨리 넘어지는데(234<314) Q 는 더 높음(279>249)
+            #   critic 이 정확하면 못하는 쪽 Q 가 더 낮아야 정상인데 반대니까 이건 부풀린거
+            #   clipq 는 같은 계산으로 2% 정도만 차이 -> min 이 부풀림 잘라낸거지
+            #   (버퍼에 옛날 상태 섞여있고 보상 step 마다 일정하다 가정한거라 대충이긴 한데 6 vs 86 차이라 결론은 확실)
+            # 천장 얘기
+            #   singleq: 부풀린 Q 쪽 행동으로 actor 가 몰려가서 좁게 고정(H -2.2) -> 실제론 별로라 일찍 넘어짐
+            #            근데 critic 은 계속 좋다고 하니까 딴거 찾을 이유가 없음 -> train 상위5% 1051 에서 막힘
+            #   clipq  : Q 가 실제랑 맞으니까 가짜 좋은 행동에 안 끌려감 + 덜 좁혀서(H -1.3) 이것저것 해봄
+            #            해보다 진짜 좋은 행동 걸리면 critic 이 그걸 제대로 높게 쳐줌 -> 그쪽으로 감
+            #            그래서 위로 튀는 판(상위5% 1530, eval 최고 2004)이 나오고 그게 다음 학습으로 이어짐
+            next_qs = next_qs.min(dim=0).values
         else:
             raise ValueError(
                 f"Invalid critic backup strategy {self.target_critic_backup_type}"
@@ -197,15 +216,17 @@ class SoftActorCritic(nn.Module):
         # Compute target values
         with torch.no_grad():
             # TODO(Section 3.2): Sample from the actor and compute next Q-values
-            next_action_distribution = None
-            next_action = None
-            next_qs = None
+            next_action_distribution = self.actor(next_obs)
+            next_action = next_action_distribution.sample()
+            # 지금 학습 no grad 고 s' 일대 a 했을대 값 궁금한거지..?
+            next_qs = self.target_critic(obs=next_obs, action=next_action)
             # ENDTODO
 
             if self.use_entropy_bonus and self.backup_entropy:
                 # TODO(Section 3.3): Add entropy bonus to the target values for SAC
-                next_action_entropy = None
+                next_action_entropy = self.entropy(next_action_distribution)
                 # Hint: next_qs = ...
+                next_qs += next_action_entropy * self.get_temperature()
                 # ENDTODO
 
             # Handle Q-values from multiple different target critic networks (if necessary)
@@ -217,7 +238,7 @@ class SoftActorCritic(nn.Module):
             ), next_qs.shape
 
             # TODO(Section 3.2): Compute the target Q-value
-            target_values = None
+            target_values = reward + (1-done.float())*self.discount*next_qs
             # ENDTODO
             assert target_values.shape == (
                 self.num_critic_networks,
@@ -226,11 +247,11 @@ class SoftActorCritic(nn.Module):
 
         # TODO(Section 3.2): Update the critic
         # Predict Q-values
-        q_values = None
+        q_values = self.critic(obs, action)
         assert q_values.shape == (self.num_critic_networks, batch_size), q_values.shape
 
         # Compute loss
-        loss = None
+        loss = self.critic_loss(q_values, target_values)
         # ENDTODO
 
         self.critic_optimizer.zero_grad()
@@ -250,7 +271,8 @@ class SoftActorCritic(nn.Module):
 
         # TODO(Section 3.3): Compute the entropy of the action distribution.
         # Note: Think about whether to use .rsample() or .sample() here...
-        return None
+        action = action_distribution.rsample()
+        return -action_distribution.log_prob(action)
         # ENDTODO
 
     def actor_loss_reparametrize(self, obs: torch.Tensor):
@@ -261,12 +283,14 @@ class SoftActorCritic(nn.Module):
 
         # TODO(Section 3.4): Sample actions using reparameterization (replace the placeholder below)
         # Note: Think about whether to use .rsample() or .sample() here, and why...
-        action = torch.zeros(batch_size, self.action_dim, device=obs.device) # replace this with the correct action
+        # action = torch.zeros(batch_size, self.action_dim, device=obs.device) # replace this with the correct action
+        action = action_distribution.rsample()
         assert action.shape == (batch_size, self.action_dim), action.shape
         # ENDTODO
 
         # TODO(Section 3.4): Compute Q-values for the sampled state-action pair (replace the placeholder below)
-        q_values = torch.zeros(self.num_critic_networks, batch_size, device=obs.device) # replace this with the correct q_values
+        # q_values = torch.zeros(self.num_critic_networks, batch_size, device=obs.device) # replace this with the correct q_values
+        q_values = self.critic(obs, action)
         assert q_values.shape == (self.num_critic_networks, batch_size), q_values.shape
         # ENDTODO
 
@@ -274,7 +298,8 @@ class SoftActorCritic(nn.Module):
         log_prob = action_distribution.log_prob(action)
 
         # TODO(Section 3.4): Compute the actor loss (replace the placeholder below)
-        loss = torch.tensor(0.0, device=obs.device) # replace this with the correct loss
+        # loss = torch.tensor(0.0, device=obs.device) # replace this with the correct loss
+        loss = -q_values.mean()
         # ENDTODO
 
         return loss, torch.mean(self.entropy(action_distribution)), log_prob
@@ -286,7 +311,7 @@ class SoftActorCritic(nn.Module):
         loss, entropy, log_prob = self.actor_loss_reparametrize(obs)
 
         # TODO(Section 3.3): Add the entropy bonus to the actor loss: loss -= [your entropy bonus here]
-        pass
+        loss -= entropy * self.get_temperature()
         # ENDTODO
 
         self.actor_optimizer.zero_grad()
@@ -318,8 +343,9 @@ class SoftActorCritic(nn.Module):
             return {}
 
         # TODO(Section 3.5): Implement dual gradient descent for temperature tuning
-        alpha = None
-        alpha_loss = None
+        # 베타 값인데 동시에 log_alpha 랑 기울기 공유? grad=True..?
+        alpha = torch.exp(self.log_alpha)
+        alpha_loss = (alpha * (-log_prob - self.target_entropy)).mean()
 
         self.alpha_optimizer.zero_grad()
         alpha_loss.backward()
@@ -359,12 +385,12 @@ class SoftActorCritic(nn.Module):
         critic_infos = []
         # TODO(Section 3.2): Update the critic for num_critic_updates steps
         for _ in range(self.num_critic_updates):
-            info = None
+            info = self.update_critic(observations, actions, rewards, next_observations, dones)
             critic_infos.append(info)
         # ENDTODO
 
         # TODO(Section 3.3): Enable the actor update (once you have implemented entropy)
-        actor_info = {}
+        actor_info = self.update_actor(observations)
         # ENDTODO
 
         # Update alpha (temperature) using dual gradient descent (Section 3.5)
@@ -378,7 +404,14 @@ class SoftActorCritic(nn.Module):
         #  - step
         #  - self.target_update_period (None when using soft updates)
         #  - self.soft_target_update_rate (None when using hard updates)
-        pass
+        # 지금 soft actor critic 하는거니까 위에서 저 period 를 보면 즉 매번 조금씩 안 따라가면 soft 하게 안하고 hard 하게 하는거네?
+        if self.target_update_period is not None:
+            # Hard?
+            if step % self.target_update_period == 0:
+                self.update_target_critic()
+        else:
+            # Soft?
+            self.soft_update_target_critic(self.soft_target_update_rate)
         # ENDTODO
 
         # Average the critic info over all of the steps
