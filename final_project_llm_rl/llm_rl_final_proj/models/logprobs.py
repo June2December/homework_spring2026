@@ -18,6 +18,8 @@ def compute_per_token_logprobs(
         # TODO(student): run the causal LM, align logits with the next-token targets,
         # and return per-token log-probabilities of the observed tokens.
         # Hint: use F.cross_entropy with reduction='none' for memory efficiency.
+        model_output = model(input_ids, attention_mask)
+        # return F.cross_entropy(input=, target=, redunction='none')
         raise NotImplementedError("Implement compute_per_token_logprobs in the student starter.")
 
 

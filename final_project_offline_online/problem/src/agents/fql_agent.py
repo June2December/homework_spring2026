@@ -51,7 +51,12 @@ class FQLAgent(nn.Module):
         observation = ptu.from_numpy(np.asarray(observation))[None]
         # TODO(student): Compute the action for evaluation
         # Hint: Unlike SAC+BC and IQL, the evaluation action is *sampled* (i.e., not the mode or mean) from the policy
-        action = ...
+        # 힌트가 sample 이라는데 VectorFieldPolicy 보면 forward 에 net 그냥 통과한 다움에 웬 tanh ? 그리고 cat
+        # 그리고 웬 action_dim 만큼 noise 에 곱 그냥 noise 곱이 아니라 긜고 수식엔 없던 웬 clamp?
+
+        # action 같이 받는 VectorFieldPolicy 인거 같은데, 
+        noise = torch.randn(observation.shape[0], self.action_dim, device=ptu.device)
+        action = self.onestep_actor(observation, noise)
         action = torch.clamp(action, -1, 1)
         return ptu.to_numpy(action)[0]
 
@@ -62,7 +67,25 @@ class FQLAgent(nn.Module):
         """
         # TODO(student): Compute the BC flow action using the Euler method for `self.flow_steps` steps
         # Hint: This function should *only* be used in `update_onestep_actor`
-        action = ...
+
+        """
+        결극 여기선 노이즈 같이 받아서 그때의 각 시점 별로 노이즈 있을때 어떻게 움직일지 학습하는 v net 이니까
+        오일러 적분인가 그거 있어야 하고 노이즈느 인자로 받으니까 냅두고
+        반환도 action 이니까 이 함수는 
+        생 노이즈에서 시작해서 조금씩 v_net 의 출력을 더해주면 되나
+        """
+        # a = (1 - t)z + t * a / 는 학습할때 a 틸트인데
+
+        dt = 1 / self.flow_steps
+        # 출발 위치 t = 0 일 때 1*z + 0*a ??
+        action = noise
+        for i in range(self.flow_steps):
+            # cat 으로 붙이려면 행 수(B)가 같아야 해서 숫자 하나가 아니라 샘플마다 t 를 하나씩 가진 [B, 1]
+            times = torch.full((*noise.shape[:-1], 1), i * dt, device=noise.device)
+
+            # bc_actor 가 teasher 인거
+            v = self.bc_actor(observation, action, times)
+            action = action + dt * v
         action = torch.clamp(action, -1, 1)
         return action
 
@@ -81,8 +104,15 @@ class FQLAgent(nn.Module):
         # TODO(student): Compute the Q loss
         # Hint: Use the one-step actor to compute next actions
         # Hint: Remember to clamp the actions to be in [-1, 1] when feeding them to the critic!
-        q = ...
-        loss = ...
+        
+        # 여기서도 Q 가 두개긴 한데
+        q = self.critic(observations, actions)
+        with torch.no_grad():
+            z = torch.randn_like(actions)
+            next_actions = torch.clamp(self.onestep_actor(next_observations, z), -1, 1)
+            next_q = self.target_critic(next_observations, next_actions).mean(dim=0)
+            y = rewards + self.discount * (1 - dones) * next_q
+        loss = ((q - y)**2).mean(dim=-1).sum()
 
         self.critic_optimizer.zero_grad()
         loss.backward()
@@ -105,7 +135,17 @@ class FQLAgent(nn.Module):
         Update the BC actor
         """
         # TODO(student): Compute the BC flow loss
-        loss = ...
+        # BC 항이 손실함수에 별도로 없는데 뭐지 파이 오메가  - 파이 v 인건가 그건 distillation loss 인거 같고
+        # v 항이라면 t 인 self.flow_steps 입력 받아야 하는데 인자로 안 받고
+        
+        z =torch.randn_like(actions, device=actions.device)
+        times = torch.rand((*actions.shape[:-1], 1), device=actions.device)
+        action_tilde = (1 - times) * z + times * actions
+        pred = self.bc_actor(observations, action_tilde, times)
+
+        y = actions - z
+
+        loss = ((pred - y)**2).mean(dim=-1).mean() # 행동 차원 A로 나누고, 배치 평균
 
         self.bc_actor_optimizer.zero_grad()
         loss.backward()
@@ -126,16 +166,31 @@ class FQLAgent(nn.Module):
         """
         # TODO(student): Compute the one-step actor loss
         # Hint: Do *not* clip the one-step actor actions when computing the distillation loss
-        distill_loss = ...
+
+        """
+        웬 clip 타령 : one-step actor net 에 그냥 -1,1 clamp 값 로 넣으면 grad 사라진데 0으로 
+
+        반대로 q_loss 에선 오히려 clamp 를 해줘야 -1, 1 에서만 학습 했으니 위험
+        특히 offline RL 앞 섹션에서도 계속 implicit 이나 BC 한게 ODD 걱정이였지,,, 댕복잡하누
+        """
+
+        z = torch.randn_like(actions)
+        with torch.no_grad():
+            target_actions = self.get_bc_action(observations, z)
+        actions_pi = self.onestep_actor(observations, z)
+
+        distill_loss = self.alpha * ((actions_pi - target_actions)**2).mean(dim=-1).mean()
 
         # Hint: *Do* clip the one-step actor actions when feeding them to the critic
-        q_loss = ...
+        actions_pi_clip = torch.clamp(actions_pi, -1, 1)
+        q_loss = -self.critic(observations, actions_pi_clip).mean(dim=0).mean()
 
         # Total loss.
         loss = distill_loss + q_loss
 
         # Additional metrics for logging.
-        mse = ...
+        with torch.no_grad():
+            mse = ((actions_pi_clip - actions)**2).mean()
 
         self.onestep_actor_optimizer.zero_grad()
         loss.backward()
@@ -172,4 +227,5 @@ class FQLAgent(nn.Module):
 
     def update_target_critic(self) -> None:
         # TODO(student): Update target_critic using Polyak averaging with self.target_update_rate
-        ...
+        for target_parm, parm in zip(self.target_critic.parameters(), self.critic.parameters()):
+            target_parm.data.copy_(target_parm.data * (1 - self.target_update_rate) + parm.data * self.target_update_rate)

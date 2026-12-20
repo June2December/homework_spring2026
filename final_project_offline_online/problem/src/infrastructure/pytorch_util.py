@@ -55,6 +55,8 @@ def build_mlp(
     for _ in range(n_layers):
         layers.append(nn.Linear(in_size, size))
         # TODO(student): Add layer norm
+        # 레이어 놈은 batch 제외하고 현재 층에서의 norm 이니까 그냥 위에서 in_size, size 였으니 size 만 넘기자
+        layers.append(nn.LayerNorm(size))
         layers.append(activation)
         in_size = size
     layers.append(nn.Linear(in_size, output_size))
@@ -103,6 +105,7 @@ def build_ensemble_mlp(
         for _ in range(n_layers):
             layers.append(nn.Linear(in_size, size))
             # TODO(student): Add layer norm
+            layers.append(nn.LayerNorm(size))
             layers.append(activation.__class__())   # fresh module per layer
             in_size = size
         layers.append(nn.Linear(in_size, output_size))
