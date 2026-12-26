@@ -62,6 +62,9 @@ def sample_trajectory(
 ) -> Dict[str, np.ndarray]:
     """Sample a rollout in the environment from a policy."""
     ob, info = env.reset()
+    # 청크 agent 는 이전 에피소드에서 뽑아둔 행동이 남아 있을 수 있어서 비우고 시작
+    if hasattr(policy, "reset"):
+        policy.reset()
     obs, acs, rewards, next_obs, terminals, image_obs = [], [], [], [], [], []
     steps = 0
 
